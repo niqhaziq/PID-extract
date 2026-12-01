@@ -21,7 +21,7 @@ from openpyxl.utils import get_column_letter
 # ----------------------------------------------------------------------
 # SETTINGS YOU MAY WANT TO CHANGE
 # ----------------------------------------------------------------------
-DEFAULT_MODEL = "gemini-2.5-flash"
+DEFAULT_MODEL = "gemini-3.5-flash-lite"
 
 STATUSES = ["Compliant", "Deviation", "Non-compliant", "Provided", "Not found", "Unclear"]
 STATUS_FILL = {
@@ -496,7 +496,7 @@ def list_gemini_models(api_key):
         if any(x in low for x in ("embedding", "image", "tts", "live", "audio", "robotics", "computer", "learnlm")):
             continue
         names.append(n)
-    return sorted(names, key=lambda n: ("flash" not in n, n))
+    return sorted(names, key=lambda n: ("lite" not in n, "flash" not in n, n))
 
 
 def main():
