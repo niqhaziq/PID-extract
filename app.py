@@ -4,6 +4,7 @@ Upload a criteria Excel + one or more bidder proposals (vector PDF).
 Gemini reads each proposal and fills in what the bidder offers for every
 requirement. The result is the SAME criteria Excel with extra columns per bidder.
 """
+import hashlib
 import io
 import json
 import math
@@ -135,18 +136,99 @@ def extract_pdf(file_bytes):
     return pages, empty, len(doc)
 
 
+def chunk_lines(lines, size=3000):
+    """Word/Excel have no pages, so cut the text into ~3000-character pieces."""
+    chunks, cur, n = [], [], 0
+    for ln in lines:
+        if n + len(ln) > size and cur:
+            chunks.append("\n".join(cur))
+            cur, n = [], 0
+        cur.append(ln)
+        n += len(ln) + 1
+    if cur:
+        chunks.append("\n".join(cur))
+    return chunks
+
+
+@st.cache_data(show_spinner=False)
+def extract_docx(file_bytes):
+    """Text + tables of a .docx, as a list of text chunks."""
+    import xml.etree.ElementTree as ET
+    import zipfile
+
+    W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+    root = ET.fromstring(zipfile.ZipFile(io.BytesIO(file_bytes)).read("word/document.xml"))
+    body = root.find(W + "body")
+
+    def ptext(p):
+        return "".join(t.text or "" for t in p.iter(W + "t")).strip()
+
+    lines = []
+    for el in body:
+        if el.tag == W + "p":
+            if ptext(el):
+                lines.append(ptext(el))
+        elif el.tag == W + "tbl":
+            for tr in el.iter(W + "tr"):
+                cells = [" ".join(ptext(p) for p in tc.iter(W + "p")).strip() for tc in tr.findall(W + "tc")]
+                if any(cells):
+                    lines.append(" | ".join(cells))
+    return chunk_lines(lines)
+
+
+@st.cache_data(show_spinner=False)
+def extract_xlsx(file_bytes):
+    """Every sheet of an .xlsx as [(sheet_name, [text chunks])]."""
+    wb = load_workbook(io.BytesIO(file_bytes), data_only=True, read_only=True)
+    out = []
+    for ws in wb.worksheets:
+        lines = []
+        for i, row in enumerate(ws.iter_rows(values_only=True), start=1):
+            cells = [clean(v) for v in row if clean(v)]
+            if cells:
+                lines.append(f"R{i}: " + " | ".join(cells))
+        out.append((ws.title, chunk_lines(lines)))
+    wb.close()
+    return out
+
+
 def assemble_proposal(files):
-    """Return ([{'tag','text'}, ...] one entry per page, total_pages, pages_without_text)."""
-    pages, total_pages, empty_info = [], 0, []
+    """Return (pages, total_pages, warnings, scans).
+
+    pages = [{'tag','text'}, ...] one entry per page/section.
+    scans = pages or images with no text, which Gemini can read as pictures (OCR).
+    """
+    pages, total_pages, warn, scans = [], 0, [], []
     for f in files:
-        got, empty, n = extract_pdf(f.getvalue())
-        name = re.sub(r"\.pdf$", "", f.name, flags=re.I)[:40]
-        total_pages += n
-        if empty:
-            empty_info.append(f"{f.name}: pages {empty[:15]}{'…' if len(empty) > 15 else ''}")
-        for pno, t in got:
-            pages.append({"tag": f"{name} | page {pno}", "text": t})
-    return pages, total_pages, empty_info
+        ext = f.name.rsplit(".", 1)[-1].lower()
+        name = re.sub(r"\.(pdf|docx|xlsx|png|jpe?g)$", "", f.name, flags=re.I)[:40]
+        try:
+            if ext == "pdf":
+                got, empty, n = extract_pdf(f.getvalue())
+                total_pages += n
+                for pno in empty:
+                    scans.append({"tag": f"{name} | page {pno}", "kind": "pdf", "data": f.getvalue(), "page": pno})
+                for pno, t in got:
+                    pages.append({"tag": f"{name} | page {pno}", "text": t})
+            elif ext == "docx":
+                chunks = extract_docx(f.getvalue())
+                total_pages += len(chunks)
+                for k, t in enumerate(chunks, start=1):
+                    pages.append({"tag": f"{name} | section {k}", "text": t})
+            elif ext == "xlsx":
+                for sheet, chunks in extract_xlsx(f.getvalue()):
+                    total_pages += len(chunks)
+                    for k, t in enumerate(chunks, start=1):
+                        pages.append({"tag": f"{name} | sheet {sheet} part {k}", "text": t})
+            elif ext in ("png", "jpg", "jpeg"):
+                scans.append({"tag": f"{name} | image", "kind": "img", "data": f.getvalue(),
+                              "mime": "image/png" if ext == "png" else "image/jpeg"})
+            else:
+                warn.append(f"{f.name}: file type not supported (use PDF, DOCX, XLSX, PNG or JPG; "
+                            "save old .doc/.xls files as .docx/.xlsx first)")
+        except Exception as e:  # noqa: BLE001
+            warn.append(f"{f.name}: could not be read ({str(e)[:80]})")
+    return pages, total_pages, warn, scans
 
 
 # ---- choosing the relevant pages (free keyword search, no extra AI calls) ----
@@ -326,6 +408,56 @@ def norm_status(s):
 
 
 FATAL_RE = re.compile(r"API key|API_KEY|PERMISSION_DENIED|NOT_FOUND|INVALID_ARGUMENT|\b(400|403|404)\b")
+
+
+OCR_BATCH = 4  # scanned pages sent to Gemini in one call
+
+
+def render_scan(sc, docs):
+    """Return (png_or_jpg_bytes, mime) for one scanned page / image."""
+    if sc["kind"] == "img":
+        return sc["data"], sc["mime"]
+    key = hashlib.md5(sc["data"]).hexdigest()
+    if key not in docs:
+        docs[key] = fitz.open(stream=sc["data"], filetype="pdf")
+    return docs[key][sc["page"] - 1].get_pixmap(dpi=150).tobytes("png"), "image/png"
+
+
+def ocr_pages(client, model, scans, cache, log, tick):
+    """Let Gemini read scanned pages as pictures. Returns {tag: text}. Results are cached."""
+    from google.genai import types
+
+    out, todo, docs = {}, [], {}
+    for sc in scans:
+        key = hashlib.md5(sc["data"]).hexdigest() + "|" + sc["tag"]
+        if key in cache:
+            out[sc["tag"]] = cache[key]
+        else:
+            todo.append((key, sc))
+    for i in range(0, len(todo), OCR_BATCH):
+        group = todo[i: i + OCR_BATCH]
+        parts = []
+        for _, sc in group:
+            data, mime = render_scan(sc, docs)
+            parts.append(types.Part.from_bytes(data=data, mime_type=mime))
+        prompt = (
+            f"The {len(group)} image(s) above are scanned pages of a bidder's technical proposal, in order. "
+            "Transcribe ALL text on each image exactly as written: headings, tag numbers, values with units, "
+            "notes. Tables: one row per line, cells separated by ' | '. Do not summarise or interpret. "
+            "Return ONLY a JSON array with one object per image, in order: "
+            '{"n": <1-based image number>, "text": "<full transcription>"}.'
+        )
+        raw = call_gemini(client, model, parts + [prompt], log)
+        for it in parse_ai_json(raw):
+            try:
+                key, sc = group[int(str(it.get("n")).strip()) - 1]
+            except (ValueError, IndexError, AttributeError):
+                continue
+            text = str(it.get("text") or "").strip()
+            cache[key] = text
+            out[sc["tag"]] = text
+        tick()
+    return out
 
 
 def evaluate_bidder(client, model, title, pages, reqs, batch_size, pause, budget_chars, per_req, log, tick):
@@ -529,6 +661,11 @@ def main():
                                           "errors, lower this (e.g. 12000). If the proposal is bigger, only "
                                           "the most relevant pages are sent.")
         per_req = st.number_input("Pages searched per requirement", 1, 10, 4)
+        use_ocr = st.checkbox("Read scanned pages and images with Gemini", value=False,
+                              help="Needed for scanned PDFs and PNG/JPG files. Uses extra AI calls "
+                                   f"(1 call per {OCR_BATCH} pages).")
+        max_scan = st.number_input("Max scanned pages to read per bidder", 1, 300, 30,
+                                   help="Protects your free daily quota.")
         pause = st.number_input("Pause between AI calls (seconds)", 0, 120, 20)
         test_n = st.number_input("TEST RUN: only first N requirements (0 = all)", 0, 1000, 10,
                                  help="Start small to check results and cost before a full run.")
@@ -569,29 +706,39 @@ def main():
                    "title": title, "file": crit.name}
 
     # ---------------- step 2 ----------------
-    st.header("2. Bidder proposals (vector PDFs)")
+    st.header("2. Bidder proposals (PDF, Word, Excel or scanned images)")
     n_bid = int(st.number_input("Number of bidders", 1, 8, 2))
     bidders = []
     for i in range(n_bid):
         c1, c2 = st.columns([1, 3])
         name = c1.text_input("Bidder name", value=f"Bidder {chr(65 + i)}", key=f"bn{i}").strip() or f"Bidder {chr(65 + i)}"
-        files = c2.file_uploader(f"PDF file(s) for {name}", type="pdf", accept_multiple_files=True, key=f"bf{i}")
+        files = c2.file_uploader(f"Proposal file(s) for {name} (PDF, Word, Excel, PNG/JPG)",
+                                 type=["pdf", "docx", "xlsx", "png", "jpg", "jpeg"], accept_multiple_files=True, key=f"bf{i}")
         if files:
             with st.spinner(f"Reading {name}…"):
-                pages, n_pages, empty = assemble_proposal(files)
+                pages, n_pages, warns, scans = assemble_proposal(files)
             chars = sum(len(p["text"]) for p in pages)
-            c2.caption(f"{len(files)} file(s), {n_pages} pages, ~{chars // 4:,} tokens of text"
+            c2.caption(f"{len(files)} file(s), {n_pages} pages/sections, ~{chars // 4:,} tokens of text"
                        + (" - too big to send whole, so only the most relevant pages are sent per AI call"
                           if chars > int(budget_tok) * 4 else ""))
-            if empty:
-                c2.warning("No text on: " + "; ".join(empty) + " (scanned image? the AI cannot read these)")
-            bidders.append((name, pages))
+            if warns:
+                c2.warning("\n\n".join(warns))
+            if scans:
+                used = min(len(scans), int(max_scan))
+                if use_ocr:
+                    c2.info(f"{len(scans)} scanned page(s)/image(s) found. Gemini will read {used} of them "
+                            f"(about {math.ceil(used / OCR_BATCH)} extra AI calls).")
+                else:
+                    c2.warning(f"{len(scans)} scanned page(s)/image(s) have no text and will be ignored. "
+                               "Tick 'Read scanned pages and images with Gemini' in the sidebar to include them.")
+            bidders.append((name, pages, scans if use_ocr else []))
 
     # ---------------- step 3 ----------------
     st.header("3. Run")
     ready = bool(api_key and reqs and bidders)
     todo = reqs[: int(test_n)] if test_n else reqs
     n_calls = len(bidders) * math.ceil(len(todo) / int(batch_size)) if todo else 0
+    n_calls += sum(math.ceil(min(len(sc), int(max_scan)) / OCR_BATCH) for _, _, sc in bidders)
     if not ready:
         st.info("Needs: Gemini API key (sidebar), a criteria Excel, and at least one bidder PDF.")
     else:
@@ -612,9 +759,15 @@ def main():
         st.session_state["ai"], st.session_state["final"] = ai, {}
         st.session_state["ctx"] = ctx_new
         try:
-            for name, pages in bidders:
+            for name, pages, scans in bidders:
                 label = name if name not in seen else f"{name} (2)"
                 seen.add(name)
+                if scans:
+                    note.info(f"Reading scanned pages of {label} with Gemini…")
+                    texts = ocr_pages(client, model, scans[: int(max_scan)],
+                                      st.session_state.setdefault("ocr_cache", {}),
+                                      lambda m: note.warning(m), tick)
+                    pages = pages + [{"tag": t + " (scan)", "text": x} for t, x in texts.items() if x]
                 note.info(f"Evaluating {label}: {len(todo)} requirements…")
                 ans = evaluate_bidder(client, model, ctx_new["title"], pages, todo, int(batch_size),
                                       int(pause), int(budget_tok) * 4, int(per_req),
