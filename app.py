@@ -9,6 +9,7 @@ import json
 import math
 import re
 import time
+from collections import Counter
 
 import fitz  # PyMuPDF - reads text from PDFs
 import pandas as pd
@@ -135,23 +136,81 @@ def extract_pdf(file_bytes):
 
 
 def assemble_proposal(files):
-    """Join all PDFs of one bidder into one text with page markers."""
-    parts, total_pages, empty_info = [], 0, []
+    """Return ([{'tag','text'}, ...] one entry per page, total_pages, pages_without_text)."""
+    pages, total_pages, empty_info = [], 0, []
     for f in files:
-        pages, empty, n = extract_pdf(f.getvalue())
+        got, empty, n = extract_pdf(f.getvalue())
         name = re.sub(r"\.pdf$", "", f.name, flags=re.I)[:40]
         total_pages += n
         if empty:
             empty_info.append(f"{f.name}: pages {empty[:15]}{'…' if len(empty) > 15 else ''}")
-        for pno, t in pages:
-            parts.append(f"\n[[{name} | page {pno}]]\n{t}")
-    return "".join(parts), total_pages, empty_info
+        for pno, t in got:
+            pages.append({"tag": f"{name} | page {pno}", "text": t})
+    return pages, total_pages, empty_info
+
+
+# ---- choosing the relevant pages (free keyword search, no extra AI calls) ----
+STOP = set(
+    "the and for with shall will that this from are not all any per its has have been must should may can "
+    "use used each both which when than into onto more most such also only other their there these those "
+    "within without under over between etc include included including provide provided supply supplied "
+    "complete completes equipment system systems unit units".split()
+)
+
+
+def terms(text):
+    out = []
+    for w in re.findall(r"[a-z0-9]+", text.lower()):
+        if w in STOP:
+            continue
+        if len(w) >= 3 or (len(w) == 2 and any(c.isdigit() for c in w) and any(c.isalpha() for c in w)):
+            out.append(w)
+    return out
+
+
+def build_index(pages):
+    tfs = [Counter(terms(p["text"])) for p in pages]
+    df = Counter()
+    for tf in tfs:
+        df.update(tf.keys())
+    n = len(pages)
+    return {"tfs": tfs, "idf": {t: math.log(1 + n / c) for t, c in df.items()}}
+
+
+def select_pages(pages, index, batch, budget_chars, per_req):
+    """Pick the pages most relevant to this batch. Returns (page_numbers, was_reduced)."""
+    if sum(len(p["text"]) + 40 for p in pages) <= budget_chars:
+        return list(range(len(pages))), False  # small proposal: send everything
+    tfs, idf = index["tfs"], index["idf"]
+    ranked = []
+    for rq in batch:
+        extra = ""
+        if rq["path"] and len(rq["text"]) < 40:  # short item: add its parent heading for context
+            extra = " " + rq["path"].split(" > ")[-1]
+        q = set(terms(rq["text"] + extra))
+        scores = []
+        for i, tf in enumerate(tfs):
+            s = sum(idf[t] * (1 + math.log(tf[t])) for t in q if t in tf)
+            if s > 0:
+                scores.append((s, i))
+        scores.sort(reverse=True)
+        ranked.append([i for _, i in scores[:per_req]])
+    chosen, seen, used = [], set(), 0
+    for rank in range(per_req):  # best page of every requirement first, then 2nd best...
+        for lst in ranked:
+            if rank < len(lst) and lst[rank] not in seen:
+                size = len(pages[lst[rank]]["text"]) + 40
+                if used + size <= budget_chars:
+                    seen.add(lst[rank])
+                    chosen.append(lst[rank])
+                    used += size
+    return sorted(chosen) or [0], True
 
 
 # ----------------------------------------------------------------------
 # 3. ASKING GEMINI
 # ----------------------------------------------------------------------
-def build_prompt(title, proposal, batch):
+def build_prompt(title, proposal, batch, partial=False):
     lines = []
     for rq in batch:
         where = f"[{rq['path']}] " if rq["path"] else ""
@@ -160,7 +219,10 @@ def build_prompt(title, proposal, batch):
         "You are a senior technical bid evaluator.\n\n"
         f"EVALUATION CONTEXT: {title}\n\n"
         "Below is the text extracted from the bidder's proposal (PDF). "
-        "Page markers look like [[file | page N]].\n\n"
+        "Page markers look like [[file | page N]]."
+        + (" NOTE: only the pages most likely to be relevant were selected automatically, "
+           "so 'Not found' means 'not in these pages'." if partial else "")
+        + "\n\n"
         "=== BIDDER PROPOSAL START ===\n" + proposal + "\n=== BIDDER PROPOSAL END ===\n\n"
         "TASK: For EACH requirement below, find what the bidder offers in the proposal.\n"
         "Each line is: id | [section path] item text. The section path shows which "
@@ -185,11 +247,19 @@ def build_prompt(title, proposal, batch):
     )
 
 
-def call_gemini(client, model, prompt, log, max_tries=5):
+class QuotaExhausted(Exception):
+    """Free quota is used up - waiting a few seconds will not help."""
+
+
+QUOTA_DEAD_RE = re.compile(r"PerDay|per day|limit:\s*0\b", re.I)
+
+
+def call_gemini(client, model, prompt, log, max_tries=4):
     from google.genai import types  # imported here so the app starts even if missing
 
     last = None
     for attempt in range(max_tries):
+        wait = 20 * (attempt + 1)
         try:
             resp = client.models.generate_content(
                 model=model.replace("models/", ""),
@@ -204,14 +274,27 @@ def call_gemini(client, model, prompt, log, max_tries=5):
             last = RuntimeError("Empty answer from Gemini")
         except Exception as e:  # noqa: BLE001
             last = e
-            msg = str(e)
-            temporary = any(k in msg for k in ("429", "RESOURCE_EXHAUSTED", "500", "503", "504", "UNAVAILABLE", "overloaded"))
+            msg = re.sub(r"\s+", " ", str(e))
+            rate = "429" in msg or "RESOURCE_EXHAUSTED" in msg
+            temporary = rate or any(k in msg for k in ("500", "503", "504", "UNAVAILABLE", "overloaded"))
             if not temporary:
                 raise
-        wait = 25 * (attempt + 1)
-        log(f"Gemini is busy or rate-limited. Waiting {wait}s then retrying ({attempt + 1}/{max_tries})…")
+            if rate and QUOTA_DEAD_RE.search(msg):
+                raise QuotaExhausted(
+                    f"The free quota for model '{model}' is used up (daily limit, or no free quota for "
+                    "this model). Choose another model in the sidebar (try a 'flash' or 'flash-lite' one), "
+                    "wait for the daily reset (midnight Pacific Time), or enable billing in Google AI Studio. "
+                    f"Google says: {msg[:400]}"
+                ) from e
+            m = re.search(r"retry in ([\d.]+)\s*s", msg, re.I) or re.search(r"retryDelay\D{0,6}(\d+)", msg)
+            if m:
+                wait = min(float(m.group(1)) + 3, 120)
+            log(f"Gemini refused the call: {msg[:250]} — waiting {wait:.0f}s, retry {attempt + 1}/{max_tries}")
         time.sleep(wait)
-    raise last
+    raise QuotaExhausted(
+        f"Still refused after {max_tries} tries. If the message mentions tokens, lower "
+        f"'Max text sent per AI call' in the sidebar. Last error: {str(last)[:400]}"
+    ) from last
 
 
 def parse_ai_json(text):
@@ -245,21 +328,24 @@ def norm_status(s):
 FATAL_RE = re.compile(r"API key|API_KEY|PERMISSION_DENIED|NOT_FOUND|INVALID_ARGUMENT|\b(400|403|404)\b")
 
 
-def evaluate_bidder(client, model, title, proposal, reqs, batch_size, pause, log, tick):
+def evaluate_bidder(client, model, title, pages, reqs, batch_size, pause, budget_chars, per_req, log, tick):
     """Ask Gemini for every requirement, in batches. Returns {row: answer}."""
     answers = {}
+    index = build_index(pages)
     for i in range(0, len(reqs), batch_size):
         batch = reqs[i: i + batch_size]
         err, by_id = "", {}
         try:
-            raw = call_gemini(client, model, build_prompt(title, proposal, batch), log)
+            chosen, partial = select_pages(pages, index, batch, budget_chars, per_req)
+            proposal = "".join(f"\n[[{pages[k]['tag']}]]\n{pages[k]['text']}" for k in chosen)
+            raw = call_gemini(client, model, build_prompt(title, proposal, batch, partial), log)
             for it in parse_ai_json(raw):
                 try:
                     by_id[int(str(it.get("id")).strip())] = it
                 except (ValueError, AttributeError):
                     pass
         except Exception as e:  # noqa: BLE001
-            if FATAL_RE.search(str(e)):
+            if isinstance(e, QuotaExhausted) or FATAL_RE.search(str(e)):
                 raise
             err = str(e)[:200]
         for rq in batch:
@@ -436,13 +522,16 @@ def main():
             except Exception as e:  # noqa: BLE001
                 st.warning(f"Could not list models ({str(e)[:80]}). Check the key.")
                 model = st.text_input("Gemini model", DEFAULT_MODEL)
-        batch_size = st.number_input("Requirements per AI call", 5, 80, 40,
-                                     help="Bigger = fewer calls (good for free-tier limits).")
-        pause = st.number_input("Pause between AI calls (seconds)", 0, 120, 15)
+        batch_size = st.number_input("Requirements per AI call", 5, 80, 30,
+                                     help="Bigger = fewer calls (free tiers also limit calls per day).")
+        budget_tok = st.number_input("Max proposal text sent per AI call (tokens)", 3000, 600000, 25000, step=1000,
+                                     help="Free tiers limit tokens per minute. If you still get rate-limit "
+                                          "errors, lower this (e.g. 12000). If the proposal is bigger, only "
+                                          "the most relevant pages are sent.")
+        per_req = st.number_input("Pages searched per requirement", 1, 10, 4)
+        pause = st.number_input("Pause between AI calls (seconds)", 0, 120, 20)
         test_n = st.number_input("TEST RUN: only first N requirements (0 = all)", 0, 1000, 10,
                                  help="Start small to check results and cost before a full run.")
-        max_chars = st.number_input("Max proposal size per bidder (characters)", 100_000, 4_000_000, 800_000,
-                                    step=100_000, help="About 4 characters = 1 token. Longer text is cut.")
 
     # ---------------- step 1 ----------------
     st.header("1. Evaluation criteria (Excel)")
@@ -489,24 +578,29 @@ def main():
         files = c2.file_uploader(f"PDF file(s) for {name}", type="pdf", accept_multiple_files=True, key=f"bf{i}")
         if files:
             with st.spinner(f"Reading {name}…"):
-                text, pages, empty = assemble_proposal(files)
-            c2.caption(f"{len(files)} file(s), {pages} pages, ~{len(text) // 4:,} tokens of text"
-                       + (f" - cut to {max_chars:,} characters" if len(text) > max_chars else ""))
+                pages, n_pages, empty = assemble_proposal(files)
+            chars = sum(len(p["text"]) for p in pages)
+            c2.caption(f"{len(files)} file(s), {n_pages} pages, ~{chars // 4:,} tokens of text"
+                       + (" - too big to send whole, so only the most relevant pages are sent per AI call"
+                          if chars > int(budget_tok) * 4 else ""))
             if empty:
                 c2.warning("No text on: " + "; ".join(empty) + " (scanned image? the AI cannot read these)")
-            bidders.append((name, text[: int(max_chars)]))
+            bidders.append((name, pages))
 
     # ---------------- step 3 ----------------
     st.header("3. Run")
     ready = bool(api_key and reqs and bidders)
+    todo = reqs[: int(test_n)] if test_n else reqs
+    n_calls = len(bidders) * math.ceil(len(todo) / int(batch_size)) if todo else 0
     if not ready:
         st.info("Needs: Gemini API key (sidebar), a criteria Excel, and at least one bidder PDF.")
+    else:
+        st.caption(f"This run evaluates {len(todo)} requirements for {len(bidders)} bidder(s) = "
+                   f"about {n_calls} AI calls (free tiers also limit calls per day).")
     if st.button("Run evaluation", type="primary", disabled=not ready):
-        todo = reqs[: int(test_n)] if test_n else reqs
         from google import genai
 
         client = genai.Client(api_key=api_key)
-        n_calls = len(bidders) * math.ceil(len(todo) / int(batch_size))
         bar, note = st.progress(0.0), st.empty()
         done = [0]
 
@@ -514,21 +608,24 @@ def main():
             done[0] += 1
             bar.progress(min(done[0] / n_calls, 1.0))
 
-        ai, seen = {}, set()
+        ai, seen, failed = {}, set(), False
+        st.session_state["ai"], st.session_state["final"] = ai, {}
+        st.session_state["ctx"] = ctx_new
         try:
-            for name, text in bidders:
+            for name, pages in bidders:
                 label = name if name not in seen else f"{name} (2)"
                 seen.add(name)
                 note.info(f"Evaluating {label}: {len(todo)} requirements…")
-                ans = evaluate_bidder(client, model, ctx_new["title"], text, todo,
-                                      int(batch_size), int(pause), lambda m: note.warning(m), tick)
-                ai[label] = results_to_df(todo, ans)
+                ans = evaluate_bidder(client, model, ctx_new["title"], pages, todo, int(batch_size),
+                                      int(pause), int(budget_tok) * 4, int(per_req),
+                                      lambda m: note.warning(m), tick)
+                ai[label] = results_to_df(todo, ans)  # kept even if a later bidder fails
         except Exception as e:  # noqa: BLE001
-            st.error(f"Gemini error: {e}")
-            st.stop()
-        note.success("Done. Review the tables below, then download the Excel.")
-        st.session_state["ai"], st.session_state["final"] = ai, {}
-        st.session_state["ctx"] = ctx_new
+            failed = True
+            note.error(f"Stopped: {e}")
+        if not failed:
+            note.success("Done. Review the tables below, then download the Excel. "
+                         "'Not found' can also mean the right page was not selected - check those manually.")
 
     # ---------------- step 4 ----------------
     if st.session_state.get("ai"):
